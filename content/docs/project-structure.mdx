@@ -3,7 +3,33 @@ title: 项目结构与运行原理
 description: app.ts、index.ts、modules.gen.ts 各管什么；一次请求如何从 Elysia 走到服务。
 ---
 
-Elymono 项目里，后端代码分成四层，各自职责很清楚。
+Elymono 项目按「组合根 + 领域模块」组织：`apps/*` 是应用壳，`packages/*` 是共享包，可复用的业务域放在顶层 `modules/*`（前后端可同包共存）。先看整体，再看后端各层职责。
+
+## 总览：按领域放代码
+
+```text
+my-app/
+├── apps/
+│   ├── api/                  # 后端壳：组合根 + 进程入口 + 配置
+│   │   └── src/
+│   │       ├── app.ts        # 唯一组合根
+│   │       ├── index.ts      # 进程入口
+│   │       └── modules.gen.ts  # elymono gen 生成（聚合已安装模块）
+│   └── web/                  # 前端壳（Next.js）
+├── modules/                  # 领域模块包（elymono add 安装，可前后端同包）
+│   └── tenancy/
+│       ├── module.json       # 声明：server 入口 + web 路由 + requires + 依赖
+│       ├── server/src/       # 默认导出 AppModule
+│       └── web/pages/        # 该领域的页面
+├── packages/
+│   ├── db/                   # @stack/db（Drizzle schema + 迁移）
+│   └── ui/                   # @stack/ui
+└── elymono.stack.json
+```
+
+- `apps/api/src/app.ts` 只做装配：把 Logger/DB/Auth 和 `...installedModules` 组成模块图，自己不实现业务。
+- 顶层 `modules/<name>/` 是**一个业务域的完整单元**：后端、前端、依赖声明放在一起，由 `elymono add/remove/gen` 管理（见 [模块来源](./modules-registry)）。
+- `apps/api/src/modules/hello` 这种目录是**模板内置的后端模块示例**，跟应用壳放在一起；它不是可分发的模块包。
 
 ## `src/app.ts`：组合根
 
@@ -64,7 +90,7 @@ import mod_tenancy from "../../modules/tenancy/server/src/index";
 export const modules = [mod_tenancy];
 ```
 
-它由 `elymono gen` 扫描 `modules/*/module.json` 重写，`app.ts` 通过 `...installedModules` 把它们并入模块图。不要手改——`elymono gen --check` 会检查是否过期。
+它由 `elymono gen` 扫描顶层 `modules/*/module.json` 重写，`app.ts` 通过 `...installedModules` 把它们并入模块图；前端侧也按同一份模块清单接入路由。不要手改——`elymono gen --check` 会检查是否过期。
 
 ## `src/shared/di.ts`：请求作用域解析
 

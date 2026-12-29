@@ -1,9 +1,11 @@
 ---
 title: 模块来源与安装
-description: 模块长什么样、module.json 有哪些字段、elymono add 做了哪些事。
+description: 领域模块包长什么样、module.json 有哪些字段、elymono add 如何把前后端一起接入。
 ---
 
-「模块」在 Elymono 里有两个层次：框架层面是 `defineModule()` 定义的 `AppModule`；项目层面是可以用 `elymono add` 安装的**模块包**——独立仓库里的可用模块，自带后端代码和（可选的）前端页面。
+「模块」在 Elymono 里有两个层次：框架层面是 `defineModule()` 定义的运行时 `AppModule`（见 [模块](./modules)）；项目层面是可以用 `elymono add` 安装的**领域模块包**——一个目录里同时放后端、前端和清单，按业务域分发与复用。
+
+这也是 Elymono 的一个关键特色：**前后端代码可以放在同一个模块包里**，而不是按技术层拆散。`module.json` 声明 server 入口和 web 路由，`elymono gen` 把它接进组合根与前端路由，`app.ts` 仍然只做装配。
 
 公开的模块库是 [elymono/modules](https://github.com/elymono/modules)，目前有 `tenancy`。templates 仓库的 `registry/index.json` 为每个模块登记了 git 来源：
 
@@ -16,21 +18,23 @@ description: 模块长什么样、module.json 有哪些字段、elymono add 做�
 }
 ```
 
-## 模块包的目录结构
+## 领域模块包的目录结构
 
 ```text
-modules/tenancy/
-├── module.json           # 清单
+modules/tenancy/                 # 一个业务域 = 一个模块包
+├── module.json                  # 清单：server/web/requires/env/dependencies
 ├── server/
-│   ├── package.json      # workspace 包（@modules/tenancy-server）
+│   ├── package.json             # workspace 包（@modules/tenancy-server）
 │   └── src/
-│       ├── index.ts      # 默认导出：一个 AppModule
-│       └── shared/       # 内部工具
+│       ├── index.ts             # 默认导出：一个 AppModule（后端入口）
+│       └── shared/
 └── web/
-    ├── pages/            # 拷进 apps/web 的 Next.js 页面
-    ├── components/       # 拷进 apps/web/src/modules/<id>/components
+    ├── pages/                   # 该域页面（接入 apps/web/app/...）
+    ├── components/              # 该域组件（接入 apps/web/src/modules/<id>/）
     └── lib/
 ```
+
+`server/` 负责 API 与业务逻辑，`web/` 负责该域页面与组件，`module.json` 把两者和依赖关系绑成一个可安装单元。
 
 ### `module.json`
 

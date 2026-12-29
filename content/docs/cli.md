@@ -36,7 +36,7 @@ bunx elymono --version
 检查项目健康状态，给出 `✓` / `⚠` 列表：
 
 - `elymono.stack.json` 与 `package.json` 是否存在、可解析；
-- 每个已装模块：`module.json` 有效、名字与目录一致、`server/src/index.ts` 存在（空壳模块会被指出，建议 `elymono add <mod> --force` 重装）、`requires` 声明依赖全部已装；
+- 每个已装领域模块包：`module.json` 有效、名字与目录一致、`server/src/index.ts` 存在（空壳模块会被指出，建议 `elymono add <mod> --force` 重装）、`requires` 声明依赖全部已装；
 - `apps/api`、`apps/web`、`.env.example` 是否存在。
 
 ### `elymono list`
@@ -53,8 +53,10 @@ bunx elymono --version
 
 重新生成派生文件：
 
-- `apps/api/src/modules.gen.ts`：扫描 `modules/*/module.json`，按 `server.entry` 为每个模块生成 import，汇总成 `modules` 数组；
-- `.env.example`：按已装模块的 `env` 字段生成。
+- `apps/api/src/modules.gen.ts`：扫描 `modules/*/module.json`，按 `server.entry` 为每个领域模块包生成 import，汇总成 `modules` 数组（供 `app.ts` 的 `...installedModules` 使用）；
+- `.env.example`：合并所有已装模块的 `env` 字段并分组生成（宿主变量 + 各模块变量）。
+
+也就是说，一个模块包声明的 server/web 入口与依赖，靠 `gen` 接进应用骨架；同域前后端能一起生效，靠的就是这份清单驱动的接线。
 
 `--check` 只比较不写入，不一致时退出码非 0，适合放 CI。
 

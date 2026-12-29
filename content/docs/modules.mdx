@@ -5,6 +5,8 @@ description: defineModule 的字段、依赖排序规则与一个完整模块示
 
 **模块**是 Elymono 里唯一的业务组织单位。它把 provider、Elysia 路由、生命周期钩子和「依赖哪些模块」打包在一起。注意它是 Elymono 自己的概念（`AppModule`），不是 InferDI 的模块——框架在初始化时把它翻译成容器注册和 Elysia 插件。
 
+> 这一页讲的是**运行时模块**（`defineModule`）。在项目工程里，它通常作为一个「领域模块包」的 server 入口被安装和接入；一个模块包还可以同时带前端页面与 `module.json` 声明。见 [项目结构](./project-structure) 与 [模块来源](./modules-registry)。
+
 ## 定义
 
 ```ts
@@ -145,3 +147,7 @@ export function createUsersModule(loggerModule: AppModule): AppModule {
 ## 暴露给其它模块什么
 
 模块之间不通过 `import` 对方的内部文件协作，而是通过**容器 key**：模块 A 的 provider 以 key `foo.service` 注册，模块 B 的路由或 provider 只需要声明 `deps: ["foo.service"]` 或 `resolve(ctx, "foo.service")`。key 一般由模块的 `index.ts` 导出，就像模板里的 `HELLO_SERVICE_KEY`。
+
+## 从模块到「领域模块包」
+
+上面定义的是运行时形状。把它放进一个可安装的目录，就成了领域模块包：`server/src/index.ts` 默认导出这个 `AppModule`，`web/` 放同一业务域的页面，`module.json` 声明入口、路由与依赖。`elymono add` 安装后，`elymono gen` 会把它聚合进 `modules.gen.ts`（前端路由也按同一份清单接入）。这就是“前后端代码同域共存、组合根只负责装配”的落地方式，细节见 [模块来源](./modules-registry)。

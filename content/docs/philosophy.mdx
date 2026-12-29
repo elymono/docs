@@ -109,12 +109,35 @@ loadConfig → sortModules → 建 root 容器并注册 providers → 挂 inferd
 
 合并后的对象以 `app.config` 为 key 注册进容器，任何 provider 都能 `deps: [APP_CONFIG_KEY]` 取到。详见 [配置](./config)。
 
-## 7. 脚手架与业务模块分离
+## 7. 按领域组织，而不是按前后端分层
 
-项目结构不是「一坨代码」，而是模板 + 模块：
+Elymono 里「模块」有两层，分工明确：
 
-- **模板**（`templates/base`）提供应用骨架：`apps/api`、`apps/web`、`packages/db`、`packages/ui`、`deploy/`；
-- **模块**（如 `tenancy`）是独立仓库里的包，`elymono add <id>` 复制到项目 `modules/<id>/` 并改写 `modules.gen.ts`；
-- CLI 管理这一切：`create`、`add`、`remove`、`gen`、`migrate`、`doctor` 等。
+- **运行时模块**：`defineModule()` 返回的 `AppModule`（providers / routes / onInit / onClose），是 core 装配的单位，见 [模块](./modules)。
+- **领域模块包**：可安装的业务单元（`modules/<name>/`），用一份 `module.json` 声明 server 入口、web 路由、依赖能力和环境变量，由 `elymono add/remove/gen` 管理。
 
-`elymono gen` 会一并重写 `.env.example`（按已装模块的 `env` 字段生成），让「环境变量」也像依赖一样可派生，`gen --check` 可在 CI 里校验是否过期。详见 [模板与栈](./templates) 与 [模块来源](./modules-registry)。
+关键点在于：**一个领域模块包可以同时承载后端和前端代码**，而不是把“API 放 apps/api、页面放 apps/web”按技术层拆散。以 `tenancy` 为例：
+
+```text
+modules/tenancy/
+├── module.json           # 声明：server 入口 + web 路由 + requires(db,auth) + 依赖
+├── server/src/index.ts   # 默认导出 AppModule（provider + /api/orgs 路由）
+└── web/pages/orgs.tsx    # 该领域的页面
+```
+
+```json title="modules/tenancy/module.json（节选）"
+{
+  "name": "tenancy",
+  "requires": ["db", "auth"],
+  "server": { "entry": "./server/src/index.ts" },
+  "web": { "next": { "routes": { "/orgs": { "page": "./web/pages/orgs.tsx", "layout": "app" } } } }
+}
+```
+
+`elymono gen` 会把已安装模块聚合进 `apps/api/src/modules.gen.ts`，`app.ts` 只需要把 `...installedModules` 并入模块图；前端页面也按同一份清单接入对应路由。结果是：
+
+- **同一个业务域的代码放在一起**（server + web + 依赖声明），增删一个领域就是 `add/remove`；
+- **组合根仍然唯一**，模块之间不互相 import 内部文件，只通过容器 key / 声明的能力协作；
+- `gen --check` 可在 CI 校验生成物（含 `.env.example`）是否过期。
+
+> `apps/api/src/modules/hello` 这种放在应用内的目录，是模板自带的后端模块示例；可复用、可分发的领域模块则放在顶层 `modules/<name>/`。详见 [项目结构](./project-structure)、[模板与栈](./templates) 与 [模块来源](./modules-registry)。

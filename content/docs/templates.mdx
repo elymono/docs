@@ -12,7 +12,7 @@ templates/
 ├── elymono.stack.json        # 根索引：模板列表 + 可用的栈
 ├── templates/
 │   └── base/                 # 唯一的模板：全栈骨架
-│       ├── apps/api/         # Elymono 后端
+│       ├── apps/api/         # Elymono 后端（含组合根 + modules.gen.ts）
 │       ├── apps/web/         # Next.js 16 前端（端口 3100）
 │       ├── packages/db/      # @stack/db：SQLite + Drizzle
 │       ├── packages/ui/      # @stack/ui
@@ -23,12 +23,14 @@ templates/
     └── stacks/               # 栈定义
 ```
 
+> 模板只提供骨架；具体业务以**领域模块包**安装到项目的 `modules/<name>/`（一个包里可同时带 server + web），再由 `elymono gen` 接入。见 [模块来源](./modules-registry)。
+
 渲染时 `__PROJECT_NAME__` 占位符被替换为项目名。每个 app 的 `tsconfig.json` 都继承 `@elymono/tsconfig/base.json`（严格模式、`noUncheckedIndexedAccess`、`types: ["bun"]`）。
 
 ## `base` 模板里有什么
 
-- **`apps/api`**：`src/app.ts` 组合根 + `src/index.ts` 进程入口 + `src/modules/hello` 示例模块、`createLoggerModule`、`createAuthModule`（`autoMigrate: false`）、`@stack/db` 数据库模块；`config/{default,development,production}.ts`。
-- **`apps/web`**：Next.js 16 App Router，`(auth)` 登录/注册页、`(app)` 应用页、`/api/*` 通过 Next rewrite 代理到 API；`src/lib/api.ts` 调 `/api/me`、`/api/hello`。
+- **`apps/api`**：`src/app.ts` 组合根 + `src/index.ts` 进程入口 + `src/modules/hello` 示例模块、`createLoggerModule`、`createAuthModule`（`autoMigrate: false`）、`@stack/db` 数据库模块；`config/{default,development,production}.ts`。`src/modules.gen.ts` 由 `elymono gen` 生成，承接已安装的领域模块。
+- **`apps/web`**：Next.js 16 App Router，`(auth)` 登录/注册页、`(app)` 应用页、`/api/*` 通过 Next rewrite 代理到 API；`src/lib/api.ts` 调 `/api/me`、`/api/hello`。领域模块的页面/组件会接入到 `app/` 与 `src/modules/<id>/`。
 - **`packages/db`**：`DB_KEY`（`db.drizzle`）、`createDatabase()`、`runMigrations()`、`schema/auth.ts`（Better Auth 的 user / session / account / verification）与 `schema/tenancy.ts`（organizations / memberships / invitations）。
 - **`deploy/compose.yaml`**：部署用的最小 compose 文件。
 - **root `package.json`**：Bun workspaces（`apps/*`、`packages/*`、`modules/*/server`）+ `catalog`（所有官方包和第三方依赖的版本集中在这里）；脚本 `dev`/`gen`/`migrate`/`doctor`/`build`/`typecheck`。
