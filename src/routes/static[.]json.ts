@@ -1,26 +1,24 @@
-import { createFileRoute } from '@tanstack/react-router';
-import { source } from '@/lib/source';
-import type { DocumentRecord } from 'typesense-fumadocs-adapter';
+import { createFileRoute } from "@tanstack/react-router";
+import { createFromSource } from "fumadocs-core/search/server";
+import { source } from "@/lib/source";
 
-async function getDocuments() {
-  const documents: DocumentRecord[] = [];
-  for (const page of source.getPages()) {
-    documents.push({
-      _id: page.url,
-      structured: await page.data.structuredData(),
-      url: page.url,
-      title: page.data.title,
-      description: page.data.description,
-      locale: page.locale,
-    });
-  }
-  return documents;
-}
+const search = createFromSource(source, {
+  language: "multilingual",
+});
 
-export const Route = createFileRoute('/static.json')({
+export const Route = createFileRoute("/static.json")({
   server: {
     handlers: {
-      GET: async () => Response.json(await getDocuments()),
+      GET: async () => {
+        const res = await search.staticGET();
+        // 预渲染时把响应体落盘为 /static.json，运行时从这里读
+        return new Response(res.body, {
+          headers: {
+            ...res.headers,
+            "content-disposition": 'attachment; filename="static.json"',
+          },
+        });
+      },
     },
   },
 });

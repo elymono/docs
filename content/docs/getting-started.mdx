@@ -1,0 +1,109 @@
+---
+title: 快速开始
+description: 用一条命令创建 Elymono 项目，启动 API 和 Web。
+---
+
+## 前置条件
+
+- [Bun](https://bun.sh) 1.3+
+- Git（CLI 会浅克隆模板仓库）
+
+## 创建项目
+
+```sh
+bun create @elymono/stack my-app
+```
+
+等价于安装 `@elymono/create-stack` 后执行 `elymono create my-app`。它会：
+
+1. 把官方模板仓库 `https://github.com/elymono/templates.git` 浅克隆到 `$XDG_CACHE_HOME/elymono/templates`（默认 `~/.cache/elymono/templates`）；
+2. 按 `elymono.stack.json` 把模板 `base` 渲染到 `./my-app`；
+3. 写 `elymono.stack.json`（记录 stack、数据库、模块、provider、registry）；
+4. 按 stack 安装模块（`api` 无模块；`saas` 安装 `tenancy`）；
+5. 运行 `elymono gen` 生成 `apps/api/src/modules.gen.ts` 与 `.env.example`；
+6. `bun install`。
+
+常用选项：
+
+| 选项 | 说明 | 默认 |
+|---|---|---|
+| `-t, --template <id>` | 模板 id | `base` |
+| `-s, --stack <name>` | 起始栈：`api` \| `saas` | `api` |
+| `-d, --database <name>` | `sqlite` \| `postgres` \| `mysql` | `sqlite` |
+| `--modules a,b` | 额外安装的模块 | 无 |
+| `--dir <path>` | 目标目录 | `<name>` |
+| `--no-install` | 跳过 `bun install` | |
+| `-y, --yes` | 接受默认值、非交互 | |
+
+> 数据库选项目前只写入 `elymono.stack.json` 的 `database` 与 `providers` 槽位，模板里的 `packages/db` 实际是 SQLite（Bun 内置 `bun:sqlite` + Drizzle）。换成 Postgres/MySQL 需要自己替换 `packages/db`。
+
+## 跑起来
+
+```sh
+cd my-app
+bun run migrate    # 生成并执行 Drizzle 迁移（首次必跑）
+bun run dev        # = elymono dev，带热重载的 API
+```
+
+API 默认监听 `http://localhost:3000`，欢迎验证：
+
+```sh
+curl http://localhost:3000/health
+# {"status":"ok"}
+
+curl "http://localhost:3000/api/hello?name=Elymono"
+# {"message":"Hello from development, Elymono!"}
+```
+
+Web 是 `apps/web` 下的 Next.js 16，默认端口 3100：
+
+```sh
+bun run --filter @app/web dev     # 或在 apps/web 里 bun run dev
+```
+
+## 选择栈
+
+```sh
+elymono create my-saas --stack saas -y
+```
+
+`saas` 栈在 `api` 的基础上给出：
+
+- `tenancy` 模块（组织、成员、邀请；服务端路由 + Next.js 页面 `/orgs`）
+- provider 槽位：`queue: queue-db`、`mailer: mail-console`、`cache: cache-memory`
+
+> 目前 provider 槽位只记录在 `elymono.stack.json` 里，`tenancy` 模块本身只需要 `db` 和 `auth` 两个核心能力。
+
+## 目录速览
+
+```text
+my-app/
+├── apps/
+│   ├── api/                 # Elymono 后端（Elysia）
+│   │   ├── config/          # default.ts / development.ts / production.ts
+│   │   ├── drizzle/         # 生成的迁移文件
+│   │   ├── data/app.db      # SQLite 数据库（运行时生成）
+│   │   └── src/
+│   │       ├── app.ts       # 组合根：createApp()
+│   │       ├── index.ts     # 进程入口：listen + 信号处理
+│   │       ├── migrate.ts   # elymono migrate 调用
+│   │       ├── modules.gen.ts   # 自动生成：已安装模块
+│   │       ├── config/schema.ts # 配置 TypeBox schema
+│   │       ├── shared/di.ts     # resolve / resolveAsync
+│   │       └── modules/hello/   # 示例模块
+│   └── web/                 # Next.js 16 前端（端口 3100）
+├── packages/
+│   ├── db/                  # @stack/db：SQLite + Drizzle + 迁移
+│   └── ui/                  # @stack/ui：共享组件
+├── modules/                 # elymono add 安装的模块（各自是 workspace 包）
+├── deploy/compose.yaml
+└── elymono.stack.json       # CLI 读取的栈信息
+```
+
+## 下一步
+
+<Cards>
+  <Card title="项目结构与运行原理" href="/docs/project-structure" />
+  <Card title="写一个自己的模块" href="/docs/modules" />
+  <Card title="CLI 命令一览" href="/docs/cli" />
+</Cards>

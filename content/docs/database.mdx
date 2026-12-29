@@ -1,0 +1,104 @@
+---
+title: 数据存储（@elymono/database 与 Drizzle）
+description: 内置的 DataStore 抽象与内存实现；以及模板项目里 Drizzle + SQLite 的实际接法。
+---
+
+Elymono 没有单一「数据库包」，而是两层：
+
+1. `@elymono/database`：一个与数据库无关的 `DataStore` 键值抽象 + 内存实现，用来给原型和小模块提供一个零配置的存储；
+2. 项目模板 `packages/db`（`@stack/db`）：真正的 SQLite + Drizzle 接入，业务模块和认证都指向它。
+
+## `@elymono/database`：DataStore 抽象
+
+```sh
+bun add @elymono/database
+```
+
+```ts
+import { createDatabaseModule, DATA_STORE_KEY, type DataStore } from "@elymono/database";
+
+const DatabaseModule = createDatabaseModule({
+  driver: "memory",               // 目前只支持 memory
+  seed: { users: { "1": { name: "Ada" } } },
+});
+
+defineApp({ modules: [DatabaseModule] });
+```
+
+`createDatabaseModule(config?)` 注册 `DATA_STORE_KEY`（`'database.store'`）到容器；`driver` 默认 `'memory'`。`seed` 在模块 `onInit` 时写入。
+
+`DataStore` 接口：
+
+```ts
+export interface DataStore {
+  get<T>(collection: string, id: string): T | undefined;
+  getAll<T>(collection: string): T[];
+  set<T>(collection: string, id: string, value: T): void;
+  delete(collection: string, id: string): boolean;
+  clear(): void;
+}
+```
+
+内存实现就是「collection → id」两层 `Map`（`createMemoryStore()` 也可以单独使用）。适合开发、测试、原型；需要事务、查询、持久化时请用真实的数据库和 ORM。
+
+> `driver` 类型目前只写着 `'memory'`。想接 Postgres/MySQL，可以参照这个接口写一个自己的 provider，注册同一个 key 或自己的 key。
+
+## 路由里用
+
+```ts
+import { DATA_STORE_KEY, type DataStore } from "@elymono/database";
+
+.get("/api/items/:id", (ctx) => {
+  const store = resolve<DataStore>(ctx, DATA_STORE_KEY);
+  return store.get("items", ctx.params.id) ?? { error: "not found" };
+})
+```
+
+## 模板里的实践：`@stack/db`（Drizzle + Bun SQLite）
+
+用模板创建的项目，`packages/db` 里是这样的：
+
+```text
+packages/db/
+├── drizzle.config.ts        # elymono migrate 读取的配置
+└── src/
+    ├── index.ts             # DB_KEY、createDatabase()、runMigrations()，重导出 drizzle-orm 和 schema
+    ├── schema/              # auth.ts（user / session / account / verification）与 tenancy.ts（organizations / memberships / invitations）
+    └── …
+```
+
+```ts
+// apps/api/src/app.ts
+import { DB_KEY, createDatabase, runMigrations, type CreateDatabaseResult } from "@stack/db";
+
+const database = createDatabase({ url: process.env.DATABASE_URL ?? "./data/app.db" });
+// createDatabase 用 bun:sqlite 打开文件，设置 WAL 与外键，`db` 是 drizzle({ client, schema })
+
+const DbModule = defineModule({
+  name: "database",
+  providers: [defineProvider({ key: DB_KEY, useValue: database.db })],   // DB_KEY = "db.drizzle"
+  onInit: async () => {
+    if (existsSync(migrationsFolder)) await runMigrations(database.db, migrationsFolder);
+  },
+  onClose: () => database.close(),
+});
+```
+
+- **迁移文件**生成在 `apps/api/drizzle/`，`elymono migrate` 先调用 `drizzle-kit generate --config packages/db/drizzle.config.ts`，再执行 `apps/api/src/migrate.ts` 把迁移应用到数据库。首次克隆后、以及改过 `packages/db/src/schema` 后都要跑一次。
+- **`DbModule.onInit` 也会再执行一次迁移**（目录存在时），对已是最新的库是空操作；这让直接 `bun run start` 也不必手动先迁移。
+- 业务模块怎么拿 Drizzle 实例？在 provider 里声明 `deps: [DB_KEY]` 即可，例如 `tenancy` 模块：
+
+```ts
+export const tenancyServiceProvider = defineProvider({
+  key: TENANCY_SERVICE_KEY,
+  deps: [DB_KEY, AUTH_INSTANCE_KEY],
+  useFactory: (resolver) => {
+    const { get } = resolver as { get(key: string): unknown };
+    const db = get(DB_KEY) as Db;
+    const auth = get(AUTH_INSTANCE_KEY) as Auth;
+    /* … 用 db.select() / db.insert() … */
+  },
+});
+```
+
+- **认证共用同一个文件**：Better Auth 拿原生句柄 `database.sqlite`，业务拿 Drizzle 实例 `database.db`，二者指向同一个 SQLite 连接。

@@ -1,0 +1,105 @@
+---
+title: 认证（@elymono/auth）
+description: "用 Better Auth 搭一个能直接用的认证模块：挂载 /api/auth/*、/api/me，以及 auth: true 路由宏。"
+---
+
+`@elymono/auth` 是 [Better Auth](https://better-auth.com) 的 Elymono 包装：它创建一个 Better Auth 实例，挂上所有认证路由和一个 `/api/me`，并把实例注册进容器供业务模块使用。
+
+## 安装
+
+```sh
+bun add @elymono/auth better-auth
+```
+
+## 创建模块
+
+```ts
+import { Database } from "bun:sqlite";
+import { createAuthModule } from "@elymono/auth";
+
+const db = new Database("./data/auth.db");
+
+const AuthModule = createAuthModule({
+  options: {
+    secret: process.env.AUTH_SECRET!,             // 至少 32 字符
+    database: db,                                 // 原生 SQLite 句柄；或 Better Auth 支持的其它适配器
+    emailAndPassword: { enabled: true },
+    baseURL: "http://localhost:3100",
+    trustedOrigins: ["http://localhost:3100"],
+  },
+  autoMigrate: true,                              // 默认 true
+  logger: appLogger,                              // 可选：{ info, warn, error, debug }
+});
+```
+
+`options` 原样传给 Better Auth 的 `betterAuth()`。模块会**立即**（调用 `createAuthModule` 时）创建一个 Better Auth 实例并注册：
+
+| key | 值 |
+|---|---|
+| `auth.config`（`AUTH_CONFIG_KEY`） | 传入的 `AuthModuleConfig` |
+| `auth.instance`（`AUTH_INSTANCE_KEY`） | Better Auth 实例，业务模块可以取来调用 `auth.api.*` |
+
+### `autoMigrate` 与数据库归属
+
+- `autoMigrate` 默认 `true`：`onInit` 里通过 `better-auth/db/migration` 的 `getMigrations(options)` 检查并执行迁移。存在 `unsafeChanges` 时抛错中止启动（从而触发应用回滚）；`schemaProblems` 只通过 `logger.warn` 提示。没有要做的变更时记一条 debug 日志。
+- **数据库连接的生命周期归调用方。** Auth 模块的 `onClose` 只打日志，不会关闭你传进来的 `db`。
+- 模板的做法是关掉它（`autoMigrate: false`），把认证表交给项目自己的 Drizzle 迁移（`packages/db`）管，认证和业务共用一个 SQLite 文件：
+
+```ts
+const AuthModule = createAuthModule({
+  options: {
+    secret: process.env.AUTH_SECRET ?? "development-secret-change-me-32chars-min",
+    database: database.sqlite,           // 原生句柄给 Better Auth
+    emailAndPassword: { enabled: true },
+    baseURL: webOrigin,
+    trustedOrigins: [webOrigin],
+  },
+  autoMigrate: false,
+});
+```
+
+## 路由
+
+模块的 `routes()` 返回一个 Elysia 插件：
+
+| 路由 | 说明 |
+|---|---|
+| `/api/auth/*` | 挂载 `auth.handler`，Better Auth 的全部端点（注册、登录、登出、会话…） |
+| `GET /api/me` | 当前用户：`{ user: { id, name, email, image } \| null }`，未登录时 `user` 为 `null` |
+
+挂载细节：Elysia 的 `.mount('/api/auth', handler)` 会剥掉前缀再交给 handler，而 Better Auth 期望完整路径 `/api/auth/...`，所以模块在转交前把 pathname 拼回去。这是实现细节，你只需要知道别在 `/api/auth` 下再定义自己的路由。
+
+## 保护路由：`auth: true` 宏
+
+`createAuthPlugin(auth)` 创建一个绑定了具体 Better Auth 实例的 Elysia 插件，提供 `auth` 宏：
+
+```ts
+import { createAuthPlugin } from "@elymono/auth";
+
+export function createUserRoutes(auth: Auth) {
+  return new Elysia({ name: "users" })
+    .use(createAuthPlugin(auth))
+    .get("/api/users/me", { auth: true }, ({ user, session }) => ({
+      user,
+      session,
+    }));
+}
+```
+
+- `{ auth: true }` 时，宏会调用 `auth.api.getSession({ headers })`；没有会话直接返回 **401**，有会话则给 handler 注入 `user` 与 `session`；
+- 不需要认证的路由不加 `auth: true` 即可。
+
+> **校验先于认证。** Elysia 会先跑 body/query 的 TypeBox 校验，再执行 `auth` 宏的 `derive`。所以未登录用户如果带着不合法的 body，拿到的是校验错误而不是 401。对敏感接口可以在 handler 顶部再检查一次或自行调整。
+
+### 在模块里拿到 Auth 实例
+
+如果模块的路由工厂需要 `auth`，有两种方式：
+
+1. 在 `app.ts` 里把 `createAuthModule` 的 `authInstance` 相关能力传进去（例如模块工厂 `createUsersModule(...)` 接受一个 `auth` 参数）；
+2. 或者在 provider 里用 `deps: [AUTH_INSTANCE_KEY]` 在容器内以 `auth.instance` 取到 Better Auth 实例（`AUTH_INSTANCE_KEY` 从 `@elymono/auth` 导出），再把「检查会话」包进自己的服务方法里。
+
+模块模板 `tenancy` 采用的是第二种：它通过 `AUTH_INSTANCE_KEY` 调 `auth.api.getSession`，不直接依赖 `createAuthPlugin`。
+
+## Web 端
+
+模板的 Next.js Web 直接 `fetch` API 的 `/api/me` 与 `/api/auth/*` 端点（见 `apps/web/src/lib/api.ts`）；`/api/me` 随 AuthModule 一起提供，所以一个刚创建、没有任何业务模块的项目也能渲染登录状态。

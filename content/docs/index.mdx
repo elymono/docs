@@ -1,30 +1,60 @@
 ---
-title: Hello World
-description: Your favourite docs framework.
+title: Elymono
+description: 基于 Bun + Elysia 2 + InferDI 的后端框架：模块即数据、依赖靠声明、失败能回滚。
 ---
 
-Hey there! Fumadocs is the docs framework that also works on Tanstack Start!
-
-## Heading
-
-Hello World!
-
-<Cards>
-  <Card title="Learn more about Tanstack Start" href="https://tanstack.com/start" />
-  <Card title="Learn more about Fumadocs" href="https://fumadocs.dev" />
-</Cards>
-
-### CodeBlock
+Elymono 是一个面向 **Bun** 的后端框架。它不发明新的 HTTP 层，而是把 [Elysia 2](https://elysiajs.com)（路由、校验、插件）与 [InferDI](https://github.com/inferdi/inferdi)（依赖注入、作用域）组合成一个有明确生命周期、可组合应用骨架：一个 `app.ts` 就能看懂整个应用是怎么装配起来的。
 
 ```ts
-console.log('Hello World');
+import { defineApp } from "@elymono/core";
+import { createLoggerModule } from "@elymono/logger";
+import { HelloModule } from "./modules/hello";
+
+const Logger = createLoggerModule({ scope: ["api"] });
+const app = defineApp({ modules: [Logger, HelloModule] });
+
+await app.listen();   // 加载配置 → 排序模块 → 注册 provider → 挂路由 → onInit → 监听 3000
 ```
 
-#### Table
+## 它解决什么问题
 
-| Head                            | Description                         |
-| ------------------------------- | ----------------------------------- |
-| `hello`                         | Hello World                         |
-| very **important**              | Hey                                 |
-| _Surprisingly_                  | Fumadocs                            |
-| very long text that looks weird | hello world hello world hello world |
+用 Elysia 写一个单体服务时，真正让人头疼的往往不是路由，而是：
+
+- **全局变量满天飞**：数据库、鉴权、日志各自 `new` 一遍、到处 import 单例。测试时没法换掉。
+- **启动顺序靠人记**：日志中间件必须比业务路由先挂；数据库连接要先建好才能在 handler 里用。
+- **启动一半挂了留下烂摊子**：模块 A 初始化成功、模块 B 抛错，A 已经开的连接没人关。
+- **配置散落各处**：端口从 `process.env` 读、开关写死在代码里、环境差异靠 `if (isProd)`。
+
+Elymono 的答案是把这一切收敛成三个描述符 + 一个应用句柄：
+
+| 概念 | 一句话 |
+|---|---|
+| **Module**（`defineModule`） | 一个业务单元：声明它依赖哪些模块、提供哪些 provider、挂哪些路由、初始化/关闭时做什么 |
+| **Provider**（`defineProvider`） | 服务在 DI 容器里的注册方式：值、同步工厂、异步工厂或类，并声明自己的依赖 |
+| **App**（`defineApp`） | 组合根：把模块列表交给框架，得到一个可 `listen()`、可 `close()` 的句柄 |
+
+## 核心思想
+
+1. **模块是纯数据，不是带副作用的类。** `defineModule` / `defineProvider` 只返回描述对象，导入一个模块不会建连接、不会起定时器。所以模块图可以在测试里随意组装。
+2. **依赖靠声明，不靠 import 顺序。** 模块用 `imports: [LoggerModule]` 声明依赖，框架按拓扑序初始化；provider 用 `deps: [APP_CONFIG_KEY, LOGGER_KEY]` 声明依赖，容器负责解析。菱形依赖自动去重，循环依赖在启动时直接报错。
+3. **路由不捕获实例，而是从请求作用域解析。** Handler 里用 `resolve(ctx, KEY)` 拿服务，框架为每个请求建一个作用域（带 `requestId`），同一个模块工厂可以被实例化多次而不共享状态。
+4. **生命周期有始有终，失败会回滚。** `onInit` 按依赖顺序执行；任何一个抛错，已经初始化的模块会按**逆序**执行 `onClose`，然后容器释放所有实现 `Symbol.asyncDispose` 的 provider。
+5. **Elymono 只管装配，不重新发明轮子。** 路由、宏、插件、TypeBox 校验归 Elysia；容器、作用域、释放归 InferDI；Elymono 只负责 Application 生命周期与回滚、模块依赖排序、Provider 声明、配置加载，以及 logger / auth / database 这几个官方集成模块。
+
+## 官方包
+
+| 包 | 作用 |
+|---|---|
+| `@elymono/core` | `defineApp`、`defineModule`、`defineProvider`、`loadConfig`、`sortModules` |
+| `@elymono/logger` | 基于 `@visulima/pail` 的请求日志模块与 `useLogger()` wide event |
+| `@elymono/auth` | 基于 Better Auth 的认证模块：挂载 `/api/auth/*`、`/api/me`、`auth: true` 宏 |
+| `@elymono/database` | 抽象 `DataStore` 键值接口 + 内存实现模块 |
+| `@elymono/create-stack` | CLI（命令名 `elymono`）：脚手架、模块安装、构建、迁移、诊断 |
+| `@elymono/tsconfig` | 共享的 `base.json` |
+
+<Cards>
+  <Card title="快速开始" description="用一条命令创建项目并跑起来" href="/docs/getting-started" />
+  <Card title="为什么这样设计" description="五个核心理念与它们背后的取舍" href="/docs/philosophy" />
+  <Card title="模块（Module）" description="模块的字段、依赖排序与写法" href="/docs/modules" />
+  <Card title="Provider 与依赖注入" description="四种注册方式、作用域与释放协议" href="/docs/providers" />
+</Cards>

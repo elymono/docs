@@ -1,0 +1,147 @@
+---
+title: 模块（Module）
+description: defineModule 的字段、依赖排序规则与一个完整模块示例。
+---
+
+**模块**是 Elymono 里唯一的业务组织单位。它把 provider、Elysia 路由、生命周期钩子和「依赖哪些模块」打包在一起。注意它是 Elymono 自己的概念（`AppModule`），不是 InferDI 的模块——框架在初始化时把它翻译成容器注册和 Elysia 插件。
+
+## 定义
+
+```ts
+import { defineModule, type AppModule } from "@elymono/core";
+
+export const HelloModule: AppModule = defineModule({
+  name: "hello",
+  imports: [LoggerModule],      // 我依赖的模块，它们会先初始化
+  providers: [helloServiceProvider],  // 注册到 DI 容器的 provider
+  routes: createHelloRoutes,    // () => Elysia 实例
+  onInit: async () => { /* 所有 provider 已注册、服务器还没监听 */ },
+  onClose: async () => { /* 关闭时，依赖我的模块先关 */ },
+});
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `name` | `string` | 模块唯一名，排序去重和错误信息都靠它 |
+| `imports` | `AppModule[]` | 依赖的模块；被导入的模块一定排在前面 |
+| `providers` | `ProviderDef[]` | 注册到 root 容器的 provider，按模块排列顺序注册 |
+| `routes` | `() => AnyElysia` | 返回一个 Elysia 实例；在**所有**模块的 provider 都注册完、但 `onInit` 之前挂载 |
+| `onInit` | `() => void \| Promise<void>` | 在所有路由挂载之后按模块顺序执行 |
+| `onClose` | `() => void \| Promise<void>` | 关闭时逆序执行；启动失败回滚时也逆序执行 |
+
+`defineModule` 本身不做任何校验或副作用，原样返回参数——它只是一个类型化的字面量。
+
+### 路由的 `routes` 是个工厂函数
+
+不是 Elysia 实例本身，而是返回实例的函数。原因：
+
+1. 路由在**初始化时**才创建，此时所有 provider 已经注册，路由里 `resolve(ctx, KEY)` 一定有东西可拿；
+2. 工厂闭包不是持久的——服务实例不要在路由工厂里 `new` 出来，而是在 handler 里按请求解析。
+
+```ts
+export function createHelloRoutes() {
+  return new Elysia({ name: "hello" })
+    .get("/api/hello", { query: HelloQuerySchema }, (ctx) => {
+      const service = resolve<HelloService>(ctx, HELLO_SERVICE_KEY);
+      useLogger().set({ module: "hello", name: ctx.query.name ?? null });
+      return { message: service.greet(ctx.query.name) };
+    })
+    .get("/health", () => ({ status: "ok" as const }));
+}
+```
+
+> 给 Elysia 一个 `name`，避免同一路由插件在多个模块中被 `.use()` 多次导致重复注册。
+
+## 依赖排序 `sortModules`
+
+`defineApp` 在初始化时会对 `modules` 做一次基于 `imports` 的深度优先拓扑排序：
+
+```text
+输入:  [HelloModule, LoggerModule]   （HelloModule.imports = [LoggerModule]）
+输出:  [LoggerModule, HelloModule]
+```
+
+规则：
+
+- **依赖先于依赖者**（后序 DFS）；
+- **同名模块只保留第一个出现的**，用于菱形依赖：`A → [B, C]`，`B → D`，`C → D` 时 D 只初始化一次；
+- **检测到环立即抛错**，错误形如 `Circular module dependency detected: a → b → a`；
+- 排序时比较的是 `name`，所以两个不同对象同名视为同一个模块（第一个生效，第二个被忽略）。同一模块被多个模块通过 `imports` 共享时，请传入**同一个模块对象**。
+
+顺序决定了三件事：provider 注册顺序、路由挂载顺序、`onInit` 顺序。日志、认证这类提供全局 Elysia 钩子的模块要排在业务模块前面——用 `imports` 或放在数组前面都可以。
+
+## 一个完整模块
+
+下面是一个最小的 `users` 模块，分三个文件：
+
+```ts title="modules/users/users.service.ts"
+import { defineProvider } from "@elymono/core";
+import { LOGGER_KEY, type Logger } from "@elymono/logger";
+
+export const USERS_SERVICE_KEY = "users.service";
+
+export interface UsersService {
+  find(id: string): string | undefined;
+  [Symbol.asyncDispose](): Promise<void>;
+}
+
+export const usersServiceProvider = defineProvider({
+  key: USERS_SERVICE_KEY,
+  scope: "singleton",
+  deps: [LOGGER_KEY],
+  useFactory: (resolver) => {
+    const { get } = resolver as { get(key: string): unknown };
+    const logger = get(LOGGER_KEY) as Logger;
+    logger.debug("[users] service created");
+
+    const store = new Map<string, string>();
+    return {
+      find: (id) => store.get(id),
+      async [Symbol.asyncDispose]() { logger.info("[users] service disposed"); },
+    } satisfies UsersService;
+  },
+});
+```
+
+```ts title="modules/users/users.routes.ts"
+import { Elysia, t } from "elysia";
+import { resolve } from "../../shared/di.js";
+import { USERS_SERVICE_KEY, type UsersService } from "./users.service.js";
+
+export function createUserRoutes() {
+  return new Elysia({ name: "users" }).get(
+    "/api/users/:id",
+    { params: t.Object({ id: t.String() }) },
+    (ctx) => {
+      const user = resolve<UsersService>(ctx, USERS_SERVICE_KEY).find(ctx.params.id);
+      return user ?? { error: "not found" };
+    },
+  );
+}
+```
+
+```ts title="modules/users/index.ts"
+import { defineModule, type AppModule } from "@elymono/core";
+import { usersServiceProvider } from "./users.service.js";
+import { createUserRoutes } from "./users.routes.js";
+
+export function createUsersModule(loggerModule: AppModule): AppModule {
+  return defineModule({
+    name: "users",
+    imports: [loggerModule],
+    providers: [usersServiceProvider],
+    routes: createUserRoutes,
+  });
+}
+```
+
+在 `app.ts` 里加进模块列表即可：`modules: [LoggerModule, HelloModule, DbModule, createUsersModule(LoggerModule)]`。
+
+## 什么时候用 `onInit` / `onClose`
+
+- `onInit`：做需要所有 provider 已注册、但服务器还没开始接请求的事。例如执行数据库迁移（模板的 `DbModule`）、校验配置组合、启动后台任务。**不要**在这里 `listen`。
+- `onClose`：释放本模块**自己持有**的资源（连接、定时器、watcher）。provider 上实现 `Symbol.asyncDispose` 的资源由容器释放，不需要重复写。`onClose` 抛出的错误会被捕获并打日志，不会阻止后续模块关闭。
+
+## 暴露给其它模块什么
+
+模块之间不通过 `import` 对方的内部文件协作，而是通过**容器 key**：模块 A 的 provider 以 key `foo.service` 注册，模块 B 的路由或 provider 只需要声明 `deps: ["foo.service"]` 或 `resolve(ctx, "foo.service")`。key 一般由模块的 `index.ts` 导出，就像模板里的 `HELLO_SERVICE_KEY`。

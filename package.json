@@ -5,7 +5,7 @@
   "sideEffects": false,
   "scripts": {
     "dev": "vite dev",
-    "build": "vite build && node --env-file-if-exists=.env.local scripts/sync-content.ts",
+    "build": "vite build",
     "start": "serve .output/public --config ../../serve.json",
     "preview": "vite preview",
     "types:check": "tsc --noEmit",

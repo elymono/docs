@@ -1,0 +1,161 @@
+---
+title: API 参考
+description: 官方包导出的函数、类型与常量速查。
+---
+
+所有官方包的源码直接以 TypeScript 发布（`main`/`types` 指向 `src/index.ts`），由 Bun 原生加载，无需构建步骤。
+
+## `@elymono/core`
+
+```ts
+import {
+  // 应用
+  defineApp,
+  AppState,
+  // 模块
+  defineModule,
+  sortModules,
+  // Provider
+  defineProvider,
+  // 配置
+  loadConfig,
+  loadConfigSync,        // @deprecated
+  deepMerge,
+  ConfigValidationError,
+  ServerConfigSchema,
+} from "@elymono/core";
+```
+
+### `defineApp(options?: AppOptions): AppHandle`
+
+| `AppOptions` 字段 | 类型 | 说明 |
+|---|---|---|
+| `modules` | `AppModule[]` | 模块列表，初始化时按 `imports` 拓扑排序 |
+| `config` | `Partial<AppConfig>` | 最高优先级的配置覆盖 |
+| `configKey` | `string` | 配置在容器里的 key，默认 `'app.config'` |
+| `configOptions` | `Omit<ConfigLoadOptions, 'overrides'>` | `configDir`、`environment`、`schema` |
+
+`AppHandle`：
+
+| 成员 | 说明 |
+|---|---|
+| `state` | `AppState`：`created` / `initializing` / `ready` / `stopping` / `stopped` / `failed` |
+| `elysia` | 底层 Elysia 实例；`created`/`failed` 时访问会抛错 |
+| `container` | root 容器（`get` / `getAsync` / `dispose` / `disposed`）；同上 |
+| `listen(port?)` | 初始化并监听。`port` 优先于配置；`0` 表示随机端口 |
+| `close()` | 逆序 `onClose` → `elysia.stop()` → `container.dispose()` |
+
+### `defineModule(def: AppModule): AppModule`
+
+`AppModule`：`name: string`、`imports?: AppModule[]`、`providers?: ProviderDef[]`、`routes?: () => AnyElysia`、`onInit?: () => void | Promise<void>`、`onClose?: () => void | Promise<void>`。
+
+### `sortModules(modules: AppModule[]): AppModule[]`
+
+深度优先拓扑排序。规则：依赖在前；同名保留先出现者（菱形依赖安全）；有环则抛 `Circular module dependency detected: a → b → a`。
+
+### `defineProvider(def: ProviderDef): ProviderDef`
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `key` | `string` | 容器 key |
+| `scope` | `'singleton' \| 'scoped' \| 'transient'` | 默认 `'singleton'` |
+| `useValue` | `unknown` | 直接注册一个值 |
+| `useFactory` | `(resolver) => unknown` | 同步工厂，收 resolver（`get` / `getAsync`） |
+| `useAsyncFactory` | `(...deps) => Promise<unknown>` | 异步工厂，按 `deps` 顺序收依赖值 |
+| `useClass` | `new (...deps) => unknown` | 类构造函数，按 `deps` 顺序注入 |
+| `deps` | `readonly string[]` | 依赖 key |
+
+`useValue` / `useFactory` / `useAsyncFactory` / `useClass` 必须恰好设一个，否则 `defineProvider` 抛错。
+
+### `loadConfig(options?: ConfigLoadOptions): Promise<ConfigResult>`
+
+| `ConfigLoadOptions` 字段 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `overrides` | `Partial<AppConfig>` | — | 最高优先级覆盖 |
+| `configDir` | `string` | `'./config'` | 相对 cwd 的目录，加载 `default` 与 `<environment>` |
+| `environment` | `string` | `process.env.NODE_ENV ?? 'development'` | |
+| `schema` | `TSchema` | — | TypeBox schema；不通过时抛 `ConfigValidationError` |
+
+返回 `{ config, environment, sources }`，`config` 已 `Object.freeze`。
+
+### 其它
+
+- `deepMerge(target, source)`：递归合并普通对象；数组与标量被覆盖；`undefined` 忽略。
+- `ConfigValidationError`：`errors: string[]`，`message` 为多行说明。
+- `ServerConfigSchema`：`{ server?: { port?, host? } }` 的 TypeBox schema，可与其它 schema `t.Intersect`。
+- `loadConfigSync(overrides?)`：**已废弃**，只合并默认值与 overrides。
+- 环境变量：`SERVER_PORT`、`SERVER_HOST`，兼容 `PORT`、`HOST`。
+
+## `@elymono/logger`
+
+```ts
+import { createLoggerModule, useLogger, LOGGER_KEY, type Logger, type LoggerConfig } from "@elymono/logger";
+```
+
+| 导出 | 说明 |
+|---|---|
+| `createLoggerModule(config?: LoggerConfig): AppModule` | 注册 `LOGGER_KEY` 并安装请求日志插件 |
+| `useLogger(): WideEvent` | 当前请求的 wide event，`set({...})` 追加字段；只能在请求上下文调用 |
+| `LOGGER_KEY` | `'logger.instance'` |
+| `Logger` | `Pail` 的别名 |
+| `LoggerConfig` | `{ level?, scope?, excludeRoutes?, includeRoutes? }` |
+
+`level` 默认：`NODE_ENV=production` 时 `info`，否则 `debug`。可取值 `trace` / `debug` / `info` / `warn` / `error` / `silent`。
+
+## `@elymono/auth`
+
+```ts
+import {
+  createAuthModule,
+  createAuthPlugin,
+  AUTH_CONFIG_KEY,
+  AUTH_INSTANCE_KEY,
+  type AuthModuleConfig,
+  type AuthInstance,
+} from "@elymono/auth";
+```
+
+| 导出 | 说明 |
+|---|---|
+| `createAuthModule(config: AuthModuleConfig): AppModule` | 注册两个 provider，挂载 `/api/auth/*` 与 `GET /api/me`，可选自动迁移 |
+| `createAuthPlugin(auth): AnyElysia` | 提供 `{ auth: true }` 路由宏，注入 `user`、`session`，无会话返回 401 |
+| `AuthModuleConfig` | `{ options: BetterAuthOptions; autoMigrate?: boolean /* 默认 true */; logger?: { info, warn, error, debug } }` |
+| `AuthInstance` | Better Auth 的 `Auth` 类型 |
+| `AUTH_CONFIG_KEY` / `AUTH_INSTANCE_KEY` | `'auth.config'` / `'auth.instance'` |
+
+## `@elymono/database`
+
+```ts
+import { createDatabaseModule, createMemoryStore, DATA_STORE_KEY, type DataStore, type DatabaseConfig } from "@elymono/database";
+```
+
+| 导出 | 说明 |
+|---|---|
+| `createDatabaseModule(config?: DatabaseConfig): AppModule` | 注册 `DATA_STORE_KEY`；`onInit` 时写入 `seed` |
+| `createMemoryStore(): DataStore` | 基于嵌套 `Map` 的内存实现 |
+| `DATA_STORE_KEY` | `'database.store'` |
+| `DataStore` | `get` / `getAll` / `set` / `delete` / `clear` |
+| `DatabaseConfig` | `{ driver?: 'memory'; seed?: Record<string, Record<string, unknown>> }` |
+
+## 模板提供的 key
+
+这些不在 `@elymono/*` 里，而是模板项目 `apps/api` 与 `packages/db` 导出的：
+
+| key | 值 | 来源 |
+|---|---|---|
+| `app.config` | 合并后的配置 | `@elymono/core` |
+| `logger.instance` | 日志器 | `@elymono/logger` |
+| `auth.config` / `auth.instance` | 认证配置 / Better Auth 实例 | `@elymono/auth` |
+| `db.drizzle`（`DB_KEY`） | Drizzle 实例 | `@stack/db` |
+| `hello.service` | 示例服务 | `apps/api/src/modules/hello` |
+| `tenancy.service` | 组织/成员/邀请服务 | `modules/tenancy` |
+
+## 模板里的请求辅助函数
+
+```ts
+// apps/api/src/shared/di.ts
+resolve<T>(ctx: unknown, key: string): T
+resolveAsync<T>(ctx: unknown, key: string): Promise<T>
+```
+
+`ctx.di.scope` 的同步 / 异步解析封装；键不存在或 provider 未注册时由 InferDI 抛错。

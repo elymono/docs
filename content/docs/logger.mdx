@@ -1,0 +1,76 @@
+---
+title: 日志（@elymono/logger）
+description: createLoggerModule、请求 wide event 与 useLogger()。
+---
+
+`@elymono/logger` 把 [@visulima/pail](https://visulima.com/docs/package/pail) 包装成一个 Elymono 模块，并加上**请求级 wide event**：每个请求收集到的字段在响应发出时作为一条日志统一输出。
+
+## 安装与接入
+
+```sh
+bun add @elymono/logger
+```
+
+```ts
+import { createLoggerModule } from "@elymono/logger";
+
+const LoggerModule = createLoggerModule({
+  level: process.env.LOG_LEVEL as "debug" | undefined,
+  scope: ["api"],
+});
+
+defineApp({ modules: [LoggerModule, /* 其它模块，imports 它或排在后面 */] });
+```
+
+`createLoggerModule(config?)` 返回一个 `AppModule`，它：
+
+- 以 `LOGGER_KEY`（`'logger.instance'`）注册一个 Pail 日志器（`Logger` 类型就是 `Pail`）；
+- `routes()` 返回请求日志插件——**全局 Elysia 钩子**，所以 logger 模块必须在业务路由之前挂载；在 `imports: [LoggerModule]` 声明，或在 `modules` 数组里放前面；
+- `onInit` 打印一行 `Logger initialized (level=…)`；`onClose` 打印 `Logger shutting down`。
+
+## 配置项
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `level` | 生产 `info`，其它 `debug` | `trace` \| `debug` \| `info` \| `warn` \| `error` \| `silent`（`silent` 时整个日志器禁用） |
+| `scope` | `['app']` | 所有日志的前缀 scope |
+| `excludeRoutes` | — | glob 模式（`*` 匹配一段路径、`**` 匹配多段），命中路径不记请求日志；先判排除再判包含 |
+| `includeRoutes` | — | 只记命中这些 glob 的路径 |
+
+> Pail 的级别名是 RFC 5424 风格（`informational` / `warning`），模块已经做好映射；`silent` 映射为不输出的级别。`level: undefined` 不是合法值——要省略就直接不传 `level` 字段。
+
+## 请求日志（wide event）
+
+装了 logger 模块后，每个请求会：
+
+1. 在最早时机（`onRequest` 钩子，404 也会经过）创建 wide event，记录 `name = "<METHOD> <path>"`；
+2. 自动带上 `method`、`path`、`requestId`（取请求里的 `x-request-id` 头，没有就生成 UUID）和小写的请求头副本（`authorization`、`cookie`、`proxy-authorization`、`set-cookie`、`x-api-key`、`x-auth-token` 这几个敏感头不会记录）；
+3. 响应发出时 `finish({ status })`，把期间通过 `useLogger().set()` 追加的字段合成**一条**日志输出；handler 抛出未处理错误时附带 `error`。
+
+在 handler 或任何被调用的函数里追加业务字段：
+
+```ts
+import { useLogger } from "@elymono/logger";
+
+export function createHelloRoutes() {
+  return new Elysia({ name: "hello" }).get("/api/hello", (ctx) => {
+    useLogger().set({ module: "hello", name: ctx.query.name ?? null });
+    return { message: "hi" };
+  });
+}
+```
+
+`useLogger()` 通过 `AsyncLocalStorage` 拿当前请求的 wide event，所以可以深层调用；**只能在请求上下文里调用**，模块 `onInit`、定时器回调、启动代码里调用会抛 `useLogger() called outside of a request context`。那些地方请用容器里的日志器：
+
+```ts
+import { LOGGER_KEY, type Logger } from "@elymono/logger";
+
+const logger = app.container.get(LOGGER_KEY) as Logger;
+logger.info("started");
+```
+
+不想记录探活路径时，给 `excludeRoutes: ["/health"]`。
+
+## 关闭时
+
+模块的 `onClose` 只输出一行 `Logger shutting down`，不关任何流。如果将来需要等缓冲区刷新，请在 `onClose` 中处理。

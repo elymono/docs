@@ -1,0 +1,120 @@
+---
+title: 设计理念
+description: 为什么 Elymono 选择「描述符 + 显式生命周期」这条路。
+---
+
+这一页讲 Elymono 背后的取舍。读完后再看 API，每个字段的用途都会显得理所当然。
+
+## 1. 组合根只有一处
+
+一个 Elymono 应用里，**只有 `app.ts` 知道完整依赖图**：它建日志模块、建数据库连接、建认证模块，把业务模块一并交给 `defineApp`。其它文件都不知道彼此的存在。
+
+```ts
+// apps/api/src/app.ts —— 唯一的组合根
+export function createApp(): AppHandle {
+  const LoggerModule = createLoggerModule({ scope: "api" });
+  const DbModule = createDbModule(database);
+  const AuthModule = createAuthModule({ options: { database: database.sqlite, /* … */ } });
+  const HelloModule = createHelloModule(LoggerModule);
+
+  return defineApp({
+    modules: [LoggerModule, HelloModule, DbModule, AuthModule, ...installedModules],
+    configOptions: { configDir: "./config", schema: AppConfigSchema },
+  });
+}
+```
+
+模板把 `app.ts` 和 `index.ts` 拆开：`createApp()` **只组装、不启动**（不监听端口、不注册信号、不 `process.exit`），所以单测可以直接 `createApp()` 再 `app.listen(0)`；`index.ts` 才是进程入口，负责处理 `SIGINT`/`SIGTERM`。
+
+> 有了这层边界，换一个数据库、把认证换成假的、替换一个模块，都只是改组合根里的一行。
+
+## 2. 模块是数据，不是类
+
+传统写法里模块是一个类，导入它就可能触发静态副作用。Elymono 里：
+
+```ts
+export function createHelloModule(loggerModule: AppModule): AppModule {
+  return defineModule({
+    name: "hello",
+    imports: [loggerModule],
+    providers: [helloServiceProvider],
+    routes: createHelloRoutes,
+  });
+}
+```
+
+`defineModule` 原样返回传入的对象；`defineProvider` 只做一件事：校验 `useValue` / `useFactory` / `useAsyncFactory` / `useClass` **四选一**。真正建连接、起服务都发生在 `app.listen()` 里。
+
+这样做带来三个能力：
+
+- 模块可以被单元测试直接组装，不需要起 HTTP；
+- 框架能**读**模块图：排序、去重、检测环、在失败时逆序关闭；
+- 一个工厂函数可以创建多份互不干扰的模块实例（`createHelloModule` 被调用两次就是两个 `hello` —— 不过同名模块在排序时只保留第一个，见 [模块](./modules)）。
+
+## 3. 依赖声明化，容器来解析
+
+两条声明线索：
+
+- **模块之间**：`imports: [LoggerModule]` 告诉框架「我依赖 logger 提供的全局钩子」。框架按拓扑序排好后再注册 provider、挂路由、跑 `onInit`。
+- **provider 之间**：`deps: [APP_CONFIG_KEY, LOGGER_KEY]` 告诉容器「建我时需要这两个 key」。工厂收到的不是具体值，而是一个只能取到这两个 key 的 resolver。
+
+而且路由里**不捕获**服务实例，而是在每个请求里取：
+
+```ts
+.get("/api/hello", (ctx) => {
+  const service = resolve<HelloService>(ctx, HELLO_SERVICE_KEY);
+  return { message: service.greet(ctx.query.name) };
+})
+```
+
+`ctx.di.scope` 是框架为每个请求创建的 InferDI 作用域，附带了 `requestId`。好处是：服务生命周期归容器所有，关闭时统一释放；请求级状态（当前用户、日志 wide event）有地方放；同一个路由工厂重复挂载也不会串数据。
+
+## 4. 失败必须能回到干净状态
+
+启动是一串有副作用的步骤。Elymono 把每一步都记下来，按逆序回滚：
+
+```text
+loadConfig → sortModules → 建 root 容器并注册 providers → 挂 inferdiElysia + 模块路由 → 依次 onInit
+                                     │
+                                     └─ 任一步抛错：
+                                        1. 已 onInit 的模块按逆序执行 onClose（单个失败只打日志）
+                                        2. dispose 容器（释放 Symbol.asyncDispose）
+                                        3. 状态置为 failed，错误原样抛出
+```
+
+正常关闭 `app.close()` 的顺序固定为：**逆序 `onClose` → `elysia.stop()` → `container.dispose()`**，最后状态变为 `stopped`。数据库连接、定时器、连接池都应该在 `onClose` 或 `Symbol.asyncDispose` 里释放，而不是靠 `process.on("exit")`。
+
+## 5. 不重造轮子
+
+| 层 | 负责什么 |
+|---|---|
+| **Elysia** | 路由、插件、宏（如 `auth: true`）、TypeBox 校验、`.mount()` 挂载第三方 handler |
+| **InferDI** | 容器、`register*` 注册、作用域 `createScope`、依赖解析、`dispose` |
+| **Elymono** | Application 生命周期状态机与回滚、模块拓扑排序、Provider 描述符、配置加载与校验、Logger / Auth / Database 集成模块 |
+
+所以你在 Elymono 里写的路由就是普通的 Elysia 代码，校验就是普通的 TypeBox schema，路由插件用 `new Elysia({ name: "..." })` 命名以免在多个 `.use()` 时重复注册。
+
+## 6. 配置是有优先级的合并，不是散落的 env
+
+`loadConfig` 按固定优先级把多层配置深合并（对象递归合并、标量和数组整体替换），最后用 TypeBox schema 校验，结果冻结：
+
+```text
+内置默认 (server.port=3000, host=0.0.0.0)
+  → config/default.ts
+  → config/<NODE_ENV>.ts
+  → 环境变量 SERVER_PORT / SERVER_HOST（兼容 PORT / HOST）
+  → defineApp({ config }) 程序化覆盖
+  → schema 校验（不通过抛 ConfigValidationError）
+```
+
+合并后的对象以 `app.config` 为 key 注册进容器，任何 provider 都能 `deps: [APP_CONFIG_KEY]` 取到。详见 [配置](./config)。
+
+## 7. 脚手架与业务模块分离
+
+项目结构不是「一坨代码」，而是模板 + 模块：
+
+- **模板**（`templates/base`）提供应用骨架：`apps/api`、`apps/web`、`packages/db`、`packages/ui`、`deploy/`；
+- **模块**（如 `tenancy`）是独立仓库里的包，`elymono add <id>` 复制到项目 `modules/<id>/` 并改写 `modules.gen.ts`；
+- CLI 管理这一切：`create`、`add`、`remove`、`gen`、`migrate`、`doctor` 等。
+
+`elymono gen` 会一并重写 `.env.example`（按已装模块的 `env` 字段生成），让「环境变量」也像依赖一样可派生，`gen --check` 可在 CI 里校验是否过期。详见 [模板与栈](./templates) 与 [模块来源](./modules-registry)。

@@ -1,0 +1,150 @@
+---
+title: 应用生命周期
+description: defineApp 的状态机、启动步骤、失败回滚与关闭顺序。
+---
+
+`defineApp(options)` 返回一个 `AppHandle`。它持有模块列表和配置选项；真正的初始化发生在第一次 `listen()`。同一套初始化逻辑可以直接用 `app.listen(0)` 启动到随机端口，也可以在测试里完成。
+
+## 状态机
+
+```text
+created ──listen()──▶ initializing ──成功──▶ ready
+                          │
+                          └──抛错──▶ failed ──再次 listen()──▶ initializing
+ready ──close()──▶ stopping ──▶ stopped
+```
+
+| 状态 | 含义 |
+|---|---|
+| `created` | 只调用了 `defineApp`，什么都没发生。访问 `app.elysia` / `app.container` 会抛错 |
+| `initializing` | 正在加载配置、注册 provider、挂路由、跑 `onInit` |
+| `ready` | HTTP 服务器已开始监听（`listen()` 的 Promise 在监听回调后才 resolve） |
+| `stopping` / `stopped` | 正在或已经关闭 |
+| `failed` | 初始化失败；已完成的初始化被回滚，可以再次 `listen()` 重试 |
+
+保护规则：
+
+- `ready` 时再 `listen()` → 抛 `Application is already running`；
+- 并发调用 `listen()`：第二个调用等待第一个的初始化结果，不会重复初始化；
+- `stopping` / `stopped` 时 `listen()` → 抛错；
+- `close()` 幂等：`stopped` 再调用直接返回；并发 `close()` 等待同一个关闭过程；
+- 在 `listen()` 的回调与 `close()` 之间有竞态保护：如果回调到达时已经在 `stopping`/`stopped`，不会把状态覆盖回 `ready`。
+
+## `listen(port?)` 的七个步骤
+
+```text
+1. loadConfig({ ...configOptions, overrides: config })
+2. sortModules(modules)                     ← imports 拓扑排序 + 环检测
+3. 建 InferDI root 容器：注册 app.config 与全部模块的 providers
+4. new Elysia({ name: "elymono-app" }).use(inferdiElysia({ container, createScope }))
+5. 按排序顺序 elysiaApp.use(mod.routes())
+6. 按排序顺序依次 await mod.onInit()
+7. 读配置里的 server.port / server.host，绑定端口（port 参数优先于配置）
+```
+
+- 第 3 步的注册顺序：`app.config` 在最前，然后按排好序的模块、模块内 provider 的顺序注册。
+- 第 4 步的 `createScope` 给每个请求的作用域注入 `request: { requestId: crypto.randomUUID() }`，这就是 handler 里 `ctx.di.scope` 能拿到 `requestId` 的来源。
+- 第 7 步：`listen(port?)` 的 `port`（包括显式 `0` 表示随机端口）**优先于**配置里的 `server.port`；`host` 用配置里的 `server.host`，默认 `0.0.0.0`。端口绑定完成后状态才变为 `ready`。
+
+## 启动失败的回滚
+
+第 1–7 步中任何一步抛错，都会进入同一个 `catch`：
+
+```text
+1. 对「已经 onInit 成功」的模块按逆序执行 onClose（单个 onClose 抛错只打日志）
+2. 若 root 容器已建：container.dispose()（尽力而为）
+3. 清空 elysiaApp / rootContainer 引用
+4. state = failed，原始错误重新抛出
+```
+
+所以 `app.listen()` 用一个 `try/catch` 包住即可：`listen()` 抛错时，已经打开的资源都已经被关闭，不需要再调用 `close()`。
+
+```ts
+try {
+  await app.listen();
+} catch (err) {
+  console.error("[app] failed to start:", err);
+  process.exit(1);
+}
+```
+
+## `close()` 的顺序
+
+无论 `ready` 还是 `failed` 状态，`close()` 都可以调用。顺序固定：
+
+```text
+1. 按初始化顺序的逆序执行各模块 onClose（失败只打日志，继续）
+2. elysia.stop()（失败只打日志，继续）
+3. container.dispose()（释放所有实现 Symbol.asyncDispose 的 provider）
+4. state = stopped
+```
+
+`stopping` 期间不会再把状态改回 `ready`。
+
+## 在进程入口里接信号
+
+模板的 `index.ts` 写法：
+
+```ts
+let shuttingDown = false;
+async function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  logger.info(`[app] ${signal} received, shutting down`);
+  await app.close();
+  process.exit(0);
+}
+process.on("SIGINT", () => void shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+```
+
+`shuttingDown` 是为了让连按两次 Ctrl+C 时不会重入。如果你需要强制超时退出，可以在 `shutdown` 里加一个 `setTimeout(() => process.exit(1), 10_000).unref()`。
+
+## 最小完整实现
+
+下面是不用模板、只依赖 `@elymono/core` 的一个应用：
+
+```ts title="src/index.ts"
+import { defineApp, defineModule, defineProvider } from "@elymono/core";
+import { Elysia, t } from "elysia";
+
+const GREETING = "greet.config";
+
+const app = defineApp({
+  modules: [
+    defineModule({
+      name: "greet",
+      providers: [
+        defineProvider({ key: GREETING, useValue: { word: "Hello" } }),
+        defineProvider({
+          key: "greet.service",
+          deps: [GREETING],
+          useFactory: (r) => {
+            const cfg = (r as { get(k: string): unknown }).get(GREETING) as { word: string };
+            return { hello: (n: string) => `${cfg.word}, ${n}!` };
+          },
+        }),
+      ],
+      routes: () =>
+        new Elysia({ name: "greet-routes" }).get(
+          "/hello",
+          { query: t.Object({ name: t.Optional(t.String()) }) },
+          (ctx) => {
+            const svc = (ctx as unknown as { di: { scope: { get(k: string): unknown } } })
+              .di.scope.get("greet.service") as { hello(n: string): string };
+            return { message: svc.hello(ctx.query.name ?? "world") };
+          },
+        ),
+    }),
+  ],
+  config: { server: { port: 3000 } },
+});
+
+await app.listen();
+process.on("SIGTERM", async () => {
+  await app.close();
+  process.exit(0);
+});
+```
+
+`app.config` 会自动注册进容器——`configKey` 默认就是 `"app.config"`。

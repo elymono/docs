@@ -1,0 +1,115 @@
+---
+title: 模块来源与安装
+description: 模块长什么样、module.json 有哪些字段、elymono add 做了哪些事。
+---
+
+「模块」在 Elymono 里有两个层次：框架层面是 `defineModule()` 定义的 `AppModule`；项目层面是可以用 `elymono add` 安装的**模块包**——独立仓库里的可用模块，自带后端代码和（可选的）前端页面。
+
+公开的模块库是 [elymono/modules](https://github.com/elymono/modules)，目前有 `tenancy`。templates 仓库的 `registry/index.json` 为每个模块登记了 git 来源：
+
+```json
+{
+  "id": "tenancy",
+  "name": "tenancy",
+  "version": "0.1.0",
+  "source": { "type": "git", "repo": "https://github.com/elymono/modules.git", "path": "modules/tenancy", "ref": "main" }
+}
+```
+
+## 模块包的目录结构
+
+```text
+modules/tenancy/
+├── module.json           # 清单
+├── server/
+│   ├── package.json      # workspace 包（@modules/tenancy-server）
+│   └── src/
+│       ├── index.ts      # 默认导出：一个 AppModule
+│       └── shared/       # 内部工具
+└── web/
+    ├── pages/            # 拷进 apps/web 的 Next.js 页面
+    ├── components/       # 拷进 apps/web/src/modules/<id>/components
+    └── lib/
+```
+
+### `module.json`
+
+```json
+{
+  "name": "tenancy",
+  "version": "0.1.0",
+  "title": "Tenancy",
+  "description": "Organizations, memberships and invitations on top of the signed-in user.",
+  "provides": ["tenancy"],
+  "requires": ["db", "auth"],
+  "optional": [],
+  "server": { "entry": "./server/src/index.ts" },
+  "web": { "next": { "routes": { "/orgs": { "page": "./web/pages/orgs.tsx", "layout": "app" } } } },
+  "env": {},
+  "dependencies": {
+    "server": { "@elymono/core": "^0.1.0", "@elymono/auth": "^0.1.0", "@stack/db": "workspace:*", "drizzle-orm": "^0.45.4", "elysia": "^2.0.0-rc.13" },
+    "web": {},
+    "contract": {}
+  }
+}
+```
+
+| 字段 | 作用 |
+|---|---|
+| `name` | 必须等于目录名 |
+| `provides` / `requires` / `optional` | 能力名。`db`、`auth`、`logger` 由模板宿主提供，不会作为模块安装；其它 `requires` 若在 registry 中存在会先安装 |
+| `server.entry` | 相对模块目录的入口，默认 `server/src/index.ts`；必须以 **default export** 导出一个 `AppModule` |
+| `web.next.routes` | `{ "/路径": { page, layout } }`，安装时渲染到 `apps/web/app/.../page.tsx`，`layout: "app"` 放进 `(app)` 路由组 |
+| `env` | 模块需要的环境变量，`elymono gen` 会写进 `.env.example` |
+| `dependencies` | `server` 合并进 `apps/api/package.json`，`web` 进 `apps/web/package.json`，`contract` 进 root `package.json` |
+
+## `elymono add <id>` 做了什么
+
+1. 从 registry 解析模块来源，按 `source`（git 仓库 + 路径 + ref）拉取模块目录；
+2. 复制到项目的 `modules/<id>/`（已存在时需要 `--force`）；
+3. 把 `dependencies.server/web/contract` 合并进对应 `package.json`；
+4. 把 `web/components`、`web/lib` 拷进 `apps/web/src/modules/<id>/`，把 `web.next.routes` 渲染成页面（重写 `@module/` import 前缀）；
+5. 重写 `apps/api/src/modules.gen.ts`，让 `app.ts` 里 `...installedModules` 能拿到模块的默认导出；
+6. 除非 `--no-install`，运行 `bun install`。
+
+模块代码在 **构建时** 被导入 `app.ts`，但它不是模板的一部分——你随时可以 `elymono remove tenancy` 把它去掉，或者在 `modules/tenancy/` 里直接改装。
+
+### 一个模块的默认导出长什么样
+
+```ts
+// modules/tenancy/server/src/index.ts
+import { defineModule, defineProvider, type AppModule } from "@elymono/core";
+import { Elysia } from "elysia";
+import { DB_KEY } from "@stack/db";
+import { AUTH_INSTANCE_KEY } from "@elymono/auth";
+
+const tenancyServiceProvider = defineProvider({
+  key: "tenancy.service",
+  deps: [DB_KEY, AUTH_INSTANCE_KEY],
+  useFactory: (resolver) => {
+    const { get } = resolver as { get(key: string): unknown };
+    const db = get(DB_KEY);            // Drizzle 实例
+    const auth = get(AUTH_INSTANCE_KEY); // Better Auth 实例
+    return { /* … listOrgs / createOrg / … */ };
+  },
+});
+
+const TenancyModule: AppModule = defineModule({
+  name: "tenancy",
+  providers: [tenancyServiceProvider],
+  routes: () => new Elysia({ name: "tenancy-routes" }).get("/api/orgs", (ctx) => { /* … */ }),
+});
+
+export default TenancyModule;
+```
+
+约定：
+
+- 只依赖 `dependencies.server` 里声明的包；
+- 通过容器 key 拿宿主的服务：`db.drizzle`、`auth.instance`、`app.config`、`logger`；
+- 路由 handler 在 Elysia 推不出上下文类型时显式标注；
+- 模块类型检查从项目根一起跑（`bun run typecheck`）。
+
+## 写自己的模块
+
+按上面的结构准备一个目录，在 registry（或自建 registry）里登记一个 git 来源即可。`elymono doctor` 会检查每个已装模块的清单是否合法、入口是否存在、`requires` 是否齐全。

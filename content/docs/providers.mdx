@@ -1,0 +1,174 @@
+---
+title: Provider 与依赖注入
+description: defineProvider 的四种注册方式、scope、依赖解析和释放协议。
+---
+
+**Provider** 描述「一个服务如何创建并注册进 DI 容器」。它在 `defineProvider` 时只是数据，真正的注册发生在 `app.listen()` 里——框架遍历排好序的模块，把每个 provider 转成 InferDI 的 `register*` 调用。
+
+## 基本形态
+
+```ts
+import { defineProvider } from "@elymono/core";
+
+export const configProvider = defineProvider({
+  key: "my.config",               // 容器里的 key，解析时用它
+  scope: "singleton",             // 生命周期，默认 singleton
+  deps: ["app.config"],           // 依赖的 key
+  useFactory: (resolver) => {     // 四选一
+    const { get } = resolver as { get(key: string): unknown };
+    return { /* … */ };
+  },
+});
+```
+
+`defineProvider` 会检查 **`useValue`、`useFactory`、`useAsyncFactory`、`useClass` 恰好设了一个**，否则抛错。
+
+## 四种注册方式
+
+| 方式 | 对应的 InferDI 调用 | 工厂收到的参数 | 取依赖的方式 |
+|---|---|---|---|
+| `useValue` | `registerValue(key, value)` | — | 直接是那个值（如配置、已建好的连接） |
+| `useFactory` | `registerFactory(key, fn, deps, scope)` | **resolver 对象** | `resolver.get(key)`（同步）/ `resolver.getAsync(key)` |
+| `useAsyncFactory` | `registerAsyncFactory(key, fn, deps, scope)` | **依赖值按 `deps` 顺序位置参数** | 直接拿到值 |
+| `useClass` | `registerClass(key, Ctor, deps, scope)` | 构造函数参数按 `deps` 顺序 | 直接拿到值 |
+
+### `useValue`：现成的值
+
+```ts
+defineProvider({ key: AUTH_INSTANCE_KEY, useValue: authInstance });
+defineProvider({ key: LOGGER_KEY, useValue: rootLogger });
+```
+
+适合已经在别处创建好的对象（配置、Better Auth 实例、日志器）。`deps` 会被忽略。
+
+### `useFactory`：同步工厂，收 resolver
+
+```ts
+export const helloServiceProvider = defineProvider({
+  key: HELLO_SERVICE_KEY,
+  deps: [APP_CONFIG_KEY, LOGGER_KEY],
+  useFactory: (resolver) => {
+    const { get } = resolver as FactoryResolver;
+    const config = get(APP_CONFIG_KEY) as AppConfig;
+    const logger = get(LOGGER_KEY) as Logger;
+    return {
+      greet: (name?: string) => `${config.hello?.greeting ?? "Hello"}, ${name ?? "world"}!`,
+      async [Symbol.asyncDispose]() { logger.info("[hello] disposed"); },
+    };
+  },
+});
+```
+
+要点：
+
+- 工厂**不直接收依赖值**，收的是一个只有 `deps` 中 key 可见的 resolver。不要闭包捕获模块作用域的实例。
+- 同步工厂里只能用 `get()`；如果依赖是异步 provider，请改用 `useAsyncFactory`。
+- 处理的是 Typed 返回值：`defineProvider` 的 `useFactory` 参数类型是双变的（bivariant），可以写 `(resolver) => …` 而不需要 `any`，拿到的值按需断言。
+
+### `useAsyncFactory`：异步工厂，收位置参数
+
+```ts
+import { defineProvider } from "@elymono/core";
+import type { AppConfig } from "elymono/core";
+
+export const databaseProvider = defineProvider({
+  key: "db.connection",
+  deps: ["app.config"],
+  useAsyncFactory: async (config) => {
+    const { database } = config as AppConfig;
+    const conn = await openDatabase(database?.url ?? ":memory:");
+    return {
+      conn,
+      async [Symbol.asyncDispose]() { await conn.close(); },
+    };
+  },
+});
+```
+
+`deps` 里列出的 key 会先被解析，再按顺序传进工厂。用它的 provider 在 handler 里必须用 `ctx.di.scope.getAsync(KEY)`（或模板的 `resolveAsync`）。
+
+### `useClass`：类
+
+```ts
+class MetricsService {
+  constructor(private readonly logger: Logger) {}
+  inc() { this.logger.info("inc"); }
+}
+defineProvider({ key: "metrics", deps: [LOGGER_KEY], useClass: MetricsService });
+```
+
+`deps` 的值会按顺序传给构造函数。
+
+## 在路由里解析
+
+Elymono 在 Elysia 上挂了 `inferdiElysia` 适配器：每个请求创建一个子作用域，附上 `request.requestId`，并挂在 handler 的 `ctx.di.scope` 上。
+
+```ts
+.get("/api/hello", (ctx) => {
+  const service = resolve<HelloService>(ctx, HELLO_SERVICE_KEY);   // 同步
+  return service.greet();
+})
+```
+
+`resolve` / `resolveAsync` 是模板 `src/shared/di.ts` 里的两个薄封装：
+
+```ts
+export function resolve<T>(ctx: unknown, key: string): T {
+  return (ctx as DiContext).di.scope.get(key) as T;
+}
+export async function resolveAsync<T>(ctx: unknown, key: string): Promise<T> {
+  return (await (ctx as DiContext).di.scope.getAsync(key)) as T;
+}
+```
+
+> 在 Elysia 2 下，`ctx` 的类型推导不一定能把 `di.scope` 带进 handler 的 `ctx` 类型，模板的 `resolve` 接收 `unknown` 就是为此。需要更强的类型时可以对 `ctx` 做一次类型断言，不要为了拿类型改用 `any` 收全局变量。
+
+## scope（生命周期）
+
+`scope` 直接传给 InferDI 的 `register*` 调用，默认 `singleton`：
+
+`Lifetime` 有三种取值（来自 InferDI）：
+
+- **`singleton`**：整个应用一个实例，所有请求共享；
+- **`scoped`**：每个请求作用域一个实例——同一个请求内的多次 `get` 拿到同一个，请求结束随作用域释放；
+- **`transient`**：每次解析都新建一个实例。
+
+如果你需要「每次请求一份状态」，优先考虑把状态放在请求作用域（`ctx.di.scope` 的输入里有 `requestId`，或者用 `AsyncLocalStorage`，`@elymono/logger` 的 `useLogger()` 就是这么做的），而不是把 service 改成请求级。
+
+## 释放协议：`Symbol.asyncDispose`
+
+任何 provider 的值只要实现了 `[Symbol.asyncDispose]()`，就会在 `app.close()`（或启动失败回滚）时由容器 `dispose()` 依次调用：
+
+```ts
+return {
+  greet: (name: string) => `Hello, ${name}!`,
+  async [Symbol.asyncDispose]() {
+    logger.info("[hello] service disposed");
+  },
+};
+```
+
+释放顺序由 InferDI 管理（依赖者先释放）。`app.close()` 之后 root 容器标记为 disposed，状态变为 `stopped`。
+
+## 容器上能直接取吗？
+
+可以。`app.container` 暴露 `get(key)`、`getAsync(key)`、`dispose()` 和 `disposed`：
+
+```ts
+const logger = app.container.get(LOGGER_KEY) as Logger;   // 在 listen() 之后
+```
+
+这适合入口处拿日志器这类「应用级」用途。业务代码里请总是从请求作用域解析，便于测试时替换。`app.container` 在 `listen()` 之前访问会抛错。
+
+## 内置 key 一览
+
+| key | 由谁注册 | 值 |
+|---|---|---|
+| `app.config` | Core（`defineApp` 初始化时） | 合并并校验后的配置（已冻结） |
+| `logger.instance` | `@elymono/logger` | Pail 日志器 |
+| `auth.config` | `@elymono/auth` | 传入的 `AuthModuleConfig` |
+| `auth.instance` | `@elymono/auth` | Better Auth 实例 |
+| `database.store` | `@elymono/database` | `DataStore`（默认内存实现） |
+| `db.drizzle` | 项目模板 `packages/db` 的 `DB_KEY` | Drizzle 实例 |
+
+`app.config` 的 key 可以用 `defineApp({ configKey: "my.config" })` 改掉，默认是 `app.config`。

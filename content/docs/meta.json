@@ -1,0 +1,26 @@
+{
+  "title": "Elymono",
+  "pages": [
+    "index",
+    "---入门---",
+    "getting-started",
+    "project-structure",
+    "---核心概念---",
+    "philosophy",
+    "modules",
+    "providers",
+    "lifecycle",
+    "config",
+    "---集成包---",
+    "logger",
+    "auth",
+    "database",
+    "---CLI---",
+    "cli",
+    "---模板与模块---",
+    "templates",
+    "modules-registry",
+    "---参考---",
+    "api-reference"
+  ]
+}
